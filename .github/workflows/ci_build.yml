@@ -1,22 +1,146 @@
-name: Build Status
-
-on: [push, pull_request]
-
+name: Check short 2bit reads against independent UCSC decoding
+on:
+  push:
+    branches: ['verify/2bit-short-reads-7421ab1']
+permissions:
+  contents: read
 jobs:
-  build:
-
-    runs-on: ubuntu-latest
-
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
     steps:
-    - uses: actions/checkout@v7
-    - name: Use Node.js
-      uses: actions/setup-node@v7
-      with:
-        node-version-file: '.nvmrc'
-    - name: Install dependencies
-      run: npm ci
-      env:
-        DEFAULT_BRANCH: master
-    - run: npm test
-      env:
-        DEFAULT_BRANCH: master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .nvmrc
+      - name: Verify changes and install
+        run: |
+          test "$(git rev-parse HEAD^)" = 7421ab1db6107bea747947be9d01b248d0a54bb0
+          test "$(git rev-parse HEAD^^)" = 391c5060a83c7aa235ecdf2a7bf437067c70cdc0
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/ci_build.yml
+          git diff --check HEAD^^ HEAD^
+          git diff --stat HEAD^^ HEAD^
+          grep -m1 'model name' /proc/cpuinfo
+          node -v
+          npm ci --no-audit --no-fund
+          git diff --exit-code -- js/genome/twobit.js test/testTwobit.js
+      - name: Test both versions with the same 2bit tests
+        run: |
+          git show HEAD^^:js/genome/twobit.js > js/genome/twobit.base.js
+          sed 's@/genome/twobit.js@/genome/twobit.base.js@' test/testTwobit.js > test/testTwobit.base.js
+          npx --no-install mocha --ui tdd test/testTwobit.base.js test/testTwobit.js --grep 'twobit( read| with ambiguity table|$| .bpt)'
+          rm test/testTwobit.base.js
+      - name: Check block ordering and decode reference windows on runner
+        run: |
+          python <<'PY'
+          import urllib.request as u, struct, json
+          from pathlib import Path
+          for genome in ['sacCer3','dm6']:
+              url=f'https://hgdownload.soe.ucsc.edu/goldenPath/{genome}/bigZips/{genome}.2bit'
+              with u.urlopen(url,timeout=90) as response:
+                  data=response.read(80000000)
+              assert 0<len(data)<80000000
+              endian='<' if struct.unpack_from('<I',data)[0]==0x1a412743 else '>'
+              magic,version,count,_=struct.unpack_from(endian+'4I',data)
+              assert magic==0x1a412743 and version==0 and count<5000
+              print('FILE',genome,count,len(data))
+              Path(genome+'.2bit').write_bytes(data)
+              def nums(pos,n):
+                  return struct.unpack_from(endian+str(n)+'I',data,pos)
+              off=16
+              records={}
+              for i in range(count):
+                  size=data[off]
+                  name=data[off+1:off+1+size].decode()
+                  pos,=nums(off+1+size,1)
+                  off+=size+5
+                  length,=nums(pos,1)
+                  pos+=4
+                  lists=[]
+                  for _ in range(2):
+                      n,=nums(pos,1)
+                      start=nums(pos+4,n)
+                      width=nums(pos+4+4*n,n)
+                      ls=list(zip(start,[a+w for a,w in zip(start,width)]))
+                      assert all(0<=a<b<=length and (not j or ls[j-1][1]<=a) for j,(a,b) in enumerate(ls)),name
+                      lists.append(ls)
+                      pos+=4+8*n
+                  pos+=4
+                  assert pos+(length+3)//4<=len(data)
+                  intervals={(0,min(length,200)),(max(0,length-213),length+11)}
+                  if length>10000:
+                      for j in range(1,11):
+                          a=length*j//11
+                          intervals.add((a,a+197+j))
+                  for ls in lists:
+                      if not ls:continue
+                      for i in sorted({0,len(ls)//2,len(ls)-1}):
+                          for edge in ls[i]:
+                              for a in [max(0,edge-5),edge]:
+                                  if a<length:intervals.add((a,a+47))
+                  windows=[]
+                  for a,b in sorted(intervals):
+                      end=min(length,b)
+                      s=['TCAG'[(data[pos+j//4]>>(6-2*(j%4)))&3] for j in range(a,end)]
+                      for group in [1,0]:
+                          for l,r in lists[group]:
+                              if l>=end:break
+                              if r<=a:continue
+                              for j in range(max(a,l),min(end,r)):
+                                  s[j-a]='N' if not group else s[j-a].lower()
+                      windows.append([a,b,''.join(s)])
+                  records[name]=[length,*map(len,lists),windows]
+              assert len(records)==count
+              print('EXPECT',genome,sum(len(r[3]) for r in records.values()),sum(r[1] for r in records.values()),sum(r[2] for r in records.values()),max(records,key=lambda x:records[x][0]))
+              Path(genome+'.json').write_text(json.dumps(records))
+          PY
+      - name: Compare both readers and time short local reads
+        run: |
+          node --input-type=module <<'JS'
+          import './test/utils/mockObjects.js'
+          import assert from 'node:assert/strict'
+          import fs from 'node:fs'
+          import Before from './js/genome/twobit.base.js'
+          import After from './js/genome/twobit.js'
+          for (const id of ['sacCer3','dm6']) {
+              const records=Object.entries(JSON.parse(fs.readFileSync(id+'.json','utf8')))
+              const readers=[Before,After].map(C=>new C({twoBitURL:id+'.2bit'}))
+              let count=0,letters=0
+              for(const reader of readers)await reader.init()
+              for(const [name,[size,n,m,windows]] of records){
+                  for(const reader of readers){
+                      const rec=await reader.getSequenceRecord(name)
+                      assert.deepEqual([rec.dnaSize,rec.nBlocks.length,rec.maskBlocks.length],[size,n,m])
+                      for(const [start,end,seq] of windows)assert.equal(await reader.readSequence(name,start,end),seq,id+' '+name+' '+start+'-'+end)
+                  }
+                  count+=windows.length
+                  letters+=windows.reduce((a,w)=>a+w[2].length,0)
+              }
+              console.log('MATCH',id,records.length,count,letters)
+              const [name,[size,n,m]]=records.sort((a,b)=>b[1][0]-a[1][0])[0]
+              console.log('RECORD',id,name,size,n,m)
+              for(const label of ['first10kb','distributed','last10kb']){
+                  const starts=Array.from({length:48},(_,i)=>Math.floor((i*17%48)*(label==='distributed'?(size-201):9800)/48)+(label==='last10kb'?size-10000:0))
+                  const samples=[[],[]]
+                  for(let i=0;i<28;i++){
+                      const pair=[]
+                      for(const k of [i%2,1-i%2]){
+                          const s=[]
+                          const start=performance.now()
+                          for (const a of starts)s.push(await readers[k].readSequence(name,a,a+200))
+                          const ms=performance.now()-start
+                          if(i>=4)samples[k].push(ms)
+                          pair[k]=s
+                      }
+                      assert.deepEqual(pair[0],pair[1])
+                      assert.ok(pair[1].every(x=>x.length===200))
+                  }
+                  const [a,b]=samples.map(ns=>{const v=ns.slice().sort((x,y)=>x-y);return (v[11]+v[12])/2})
+                  console.log('TIMES',id,label,JSON.stringify(samples))
+                  console.log('RESULT',id,label,a,b,100*(1-b/a),samples[0].filter((v,i)=>v>samples[1][i]).length)
+              }
+          }
+          JS
