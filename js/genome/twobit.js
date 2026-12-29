@@ -385,8 +385,6 @@ class TwobitSequence {
     /**
      * Return blocks overlapping the genome region [start, end]
      *
-     * TODO -- optimize this, currently it uses linear search
-     * * *
      * @param start
      * @param end
      * @param blocks
@@ -395,17 +393,24 @@ class TwobitSequence {
      */
     _getOverlappingBlocks(start, end, blocks) {
 
-        const overlappingBlocks = []
-        for (let block of blocks) {
-            if (block.start > end) {
-                break
-            } else if (block.end <= start) {
-                continue
+        // N blocks and mask blocks each form ordered, disjoint runs.
+        // Find the first run that ends after the start of the query.
+        let lo = 0
+        let hi = blocks.length
+        while (lo < hi) {
+            const mid = Math.floor((lo + hi) / 2)
+            if (blocks[mid].end <= start) {
+                lo = mid + 1
             } else {
-                overlappingBlocks.push(block)
+                hi = mid
             }
         }
-        return overlappingBlocks
+
+        let stop = lo
+        while (stop < blocks.length && blocks[stop].start <= end) {
+            stop++
+        }
+        return blocks.slice(lo, stop)
     }
 
     async _loadBinaryBuffer(start, size) {
