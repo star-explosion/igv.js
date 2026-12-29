@@ -1,22 +1,204 @@
-name: Build Status
-
-on: [push, pull_request]
-
+name: Compare hg38 chr1 reads, block boundaries and sequence caching against UCSC FASTA
+on:
+  push:
+    branches: ['verify/twobit-chr1-fasta-7ca12d0']
+permissions:
+  contents: read
 jobs:
-  build:
-
-    runs-on: ubuntu-latest
-
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
     steps:
-    - uses: actions/checkout@v7
-    - name: Use Node.js
-      uses: actions/setup-node@v7
-      with:
-        node-version-file: '.nvmrc'
-    - name: Install dependencies
-      run: npm ci
-      env:
-        DEFAULT_BRANCH: master
-    - run: npm test
-      env:
-        DEFAULT_BRANCH: master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .nvmrc
+      - name: Verify changes and install
+        run: |
+          test "$(git rev-parse HEAD^)" = 7ca12d09032e33385659561db93dbedcbf8a2687
+          test "$(git rev-parse HEAD^^)" = c95211b5f51721ed7dd315acbb2c723ab171f8b7
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/ci_build.yml
+          git diff --check HEAD^^ HEAD^
+          git diff --stat HEAD^^ HEAD^
+          grep -m1 'model name' /proc/cpuinfo
+          node -v
+          npm ci --no-audit --no-fund
+          git diff --exit-code -- js/genome/twobit.js test/testTwobit.js
+      - name: Test both versions with the same 2bit tests
+        run: |
+          git show HEAD^^:js/genome/twobit.js > js/genome/twobit.base.js
+          sed 's@/genome/twobit.js@/genome/twobit.base.js@' test/testTwobit.js > test/testTwobit.base.js
+          npx --no-install mocha --ui tdd test/testTwobit.base.js test/testTwobit.js --grep 'twobit( read| with ambiguity table|$| .bpt)'
+          rm test/testTwobit.base.js
+      - name: Fetch UCSC hg38 chr1 on runner only
+        run: |
+          python - <<'PY'
+          import urllib.request as u,struct
+          src='https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.2bit'
+          def read(pos,size):
+              with u.urlopen(u.Request(src,headers={'Range':f'bytes={pos}-{pos+size-1}'}),timeout=90) as r:
+                  print('HTTP',r.status,r.headers.get('Content-Range'))
+                  if r.status==206:assert r.headers['Content-Range'].startswith(f'bytes {pos}-')
+                  elif pos:assert pos<1000000 and len(r.read(pos))==pos
+                  data=r.read(size)
+                  assert len(data)==size
+                  return data
+          index=read(0,32768)
+          endian='<' if struct.unpack_from('<I',index)[0]==0x1a412743 else '>'
+          magic,version,count,_=struct.unpack_from(endian+'4I',index)
+          assert magic==0x1a412743 and version==0
+          offsets={}
+          i=16
+          for _ in range(count):
+              n=index[i]
+              name=index[i+1:i+n+1].decode()
+              offsets[name]=struct.unpack_from(endian+'I',index,i+1+n)[0]
+              i+=5+n
+          pos=offsets['chr1']
+          size=min(v for v in offsets.values() if v>pos)-pos
+          print('INDEX',count,i,pos,size)
+          assert size<100000000 and pos>=i
+          data=read(pos,size)
+          assert struct.unpack_from(endian+'I',data)[0]==248956422
+          with open('chr1.2bit','wb') as f:
+              f.write(index[:i])
+              f.seek(pos)
+              f.write(data)
+          PY
+      - name: Get the separate UCSC chr1 FASTA as an independent reference
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 --max-time 150 'https://hgdownload.soe.ucsc.edu/goldenPath/hg38/chromosomes/chr1.fa.gz' -o chr1.fa.gz
+          python - <<'PY'
+          import gzip,collections
+          with gzip.open('chr1.fa.gz','rb') as f:
+              assert f.readline().split()[0]==b'>chr1'
+              dna=bytearray(f.read().replace(b'\n',b'').replace(b'\r',b''))
+          assert len(dna)==248956422
+          print('FASTA',len(dna),{chr(k):v for k,v in collections.Counter(dna).items()})
+          for pos,code in [(248752514,'M'),(248755122,'R')]:
+              old=chr(dna[pos-1])
+              print('SITE',pos,'original FASTA',old,'expected hg38 reader',code)
+              assert old.upper() in ('N',code)
+              dna[pos-1]=ord(code)
+          with open('chr1.seq','wb') as f:f.write(dna)
+          PY
+      - name: Compare all bases and test exact boundaries, overlapping queries and panning
+        run: |
+          node --input-type=module <<'JS'
+          import './test/utils/mockObjects.js'
+          import fs from 'node:fs'
+          import assert from 'node:assert/strict'
+          import Before from './js/genome/twobit.base.js'
+          import After from './js/genome/twobit.js'
+          import CachedSequence from './js/genome/cachedSequence.js'
+          const ref=fs.readFileSync('chr1.seq','latin1')
+          const readers=[Before,After].map(C=>new C({twoBitURL:'chr1.2bit',id:'hg38'}))
+          const chr='chr1'
+          const size=ref.length
+          await Promise.all(readers.map(r=>r.init()))
+          const records=await Promise.all(readers.map(r=>r.getSequenceRecord(chr)))
+          for(const rec of records) {
+              assert.equal(rec.dnaSize,size)
+              assert.equal(rec.nBlocks.length,168)
+              assert.equal(rec.maskBlocks.length,331893)
+              for(const blocks of [rec.nBlocks,rec.maskBlocks]){
+                  assert(blocks.every((b,i)=>b.start>=0 && b.end>b.start && b.end<=size && (!i || blocks[i-1].end<=b.start)))
+              }
+          }
+          const {nBlocks,maskBlocks}=records[1]
+          const overlap=nBlocks.filter(n=>maskBlocks.some(m=>m.start<n.end && m.end>n.start))
+          console.log('BLOCKS',nBlocks.length,maskBlocks.length,'N runs intersecting a mask',overlap.length)
+          // A sweep independently determines the short interval at either edge of every real run.
+          for (const blocks of [nBlocks,maskBlocks]) {
+              let lo=0,n=0
+              for(const b of blocks)for(const a of [b.start,b.end]){
+                  while(lo<blocks.length && blocks[lo].end<=a)lo++
+                  let hi=lo
+                  while(hi<blocks.length && blocks[hi].start<=a+1)hi++
+                  const got=readers[1]._getOverlappingBlocks(a,a+1,blocks)
+                  assert.equal(got.length,hi-lo)
+                  for(let i=lo;i<hi;i++)assert.equal(got[i-lo],blocks[i])
+                  n++
+              }
+              console.log('SWEEP',n,'one-base intervals checked against ordered sweep')
+          }
+          const mismatches=new Map()
+          let chunks=0,bases=0
+          async function compare(a,b,count=false){
+              const [x,y]=await Promise.all(readers.map(r=>r.readSequence(chr,a,b)))
+              const want=ref.slice(a,b)
+              assert.equal(x.length,want.length)
+              assert(x===y,'versions differ at '+a)
+              if(x!==want)for(let i=0;i<x.length;i++)if(x[i]!==want[i]){
+                  const key=want[i]+'->'+x[i]
+                  const p=mismatches.get(key)||{first:a+i+1,n:0}
+                  p.n++
+                  mismatches.set(key,p)
+              }
+              if(count){chunks++;bases+=x.length}
+          }
+          for(let a=0;a<size;a+=131072)await compare(a,Math.min(a+131072,size),true)
+          assert.equal(bases,size)
+          console.log('FULL',chunks,bases,'before and after identical, reference differences',Object.fromEntries(mismatches))
+          const sites=[248752514-1,248755122-1]
+          let cases=0
+          for(const x of [...sites,...nBlocks.flatMap(b=>[b.start,b.end]),...maskBlocks.filter((b,i)=>i%1009===0).flatMap(b=>[b.start,b.end])]){
+              for(const [l,r] of [[-8,0],[-1,1],[0,1],[1,8]]) {
+                  const a=Math.max(x+l,0),b=Math.min(size,x+r)
+                  if(a>=b)continue
+                  await compare(a,b)
+                  cases++
+              }
+          }
+          console.log('EDGES',cases,'extra direct reads per revision, reference differences',Object.fromEntries(mismatches))
+          for(const [i,r] of readers.entries()){
+              const Reader=[Before,After][i]
+              const plain=new Reader({twoBitURL:'chr1.2bit'})
+              for(const [p,code] of [[sites[0],'M'],[sites[1],'R']]){
+                  assert.equal(await plain.readSequence(chr,p,p+1),'N')
+                  assert.equal(await r.readSequence(chr,p,p+1),code)
+              }
+              const cache=new CachedSequence(r)
+              const coords=Array.from({length:240},(_,j)=>sites[0]-600+j*16)
+              const seqs=await Promise.all(coords.map(a=>cache.getSequence(chr,a,a+200)))
+              assert(seqs.every((s,j)=>s===ref.slice(coords[j],coords[j]+200)))
+              console.log('SHARED',i,seqs.length,'concurrent hg38 cache reads and both N to IUPAC substitutions')
+          }
+          const median=xs=>{const a=xs.slice().sort((x,y)=>x-y);return (a[5]+a[6])/2}
+          const distributed=Array.from({length:24},(_,i)=>1000000+(i*17%24)*10500000)
+          for(const [label,positions] of [
+              ['early',Array.from({length:24},(_,i)=>i*120000)],
+              ['pan',Array.from({length:240},(_,i)=>248745000+i*100)],
+              ['mixed',distributed.flatMap(a=>Array.from({length:10},(_,i)=>a+i*100))],
+              ['jump',distributed]
+          ]){
+              const expected=positions.map(a=>ref.slice(a,a+200))
+              const timings=[[],[]]
+              let misses
+              for(let round=-2;round<12;round++){
+                  for(const k of (round%2===0?[0,1]:[1,0])){
+                      const cache=new CachedSequence(readers[k])
+                      const outputs=[]
+                      let n=0
+                      const t=performance.now()
+                      for(const a of positions){
+                          if(round===-2 && !cache.getSequenceInterval(chr,a,a+200))n++
+                          outputs.push(await cache.getSequence(chr,a,a+200))
+                      }
+                      const elapsed=performance.now()-t
+                      if(round===-2){misses??=n;assert.equal(misses,n)}
+                      assert(outputs.every((s,i)=>s===expected[i]),'sequence mismatch '+label)
+                      if(round>=0)timings[k].push(elapsed)
+                  }
+              }
+              const [a,b]=timings.map(median)
+              console.log('RESULT',label,positions.length,'misses',misses,'ms',a,b,'saved %',100*(1-b/a),'wins',timings[0].filter((x,i)=>x>timings[1][i]).length,'of 12')
+              console.log('SAMPLE',label,JSON.stringify(timings.map(arr=>arr.map(t=>+t.toFixed(3)))))
+          }
+          assert.equal(mismatches.size,0)
+          console.log('PASS all bases, range boundaries and cache outputs')
+          JS
