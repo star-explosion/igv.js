@@ -1,22 +1,542 @@
-name: Build Status
-
-on: [push, pull_request]
-
+name: Compare 2bit lookups after local fixture updates
+on:
+  push:
+    branches: ['verify/twobit-c95211b']
+permissions:
+  contents: read
 jobs:
-  build:
-
-    runs-on: ubuntu-latest
-
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
     steps:
-    - uses: actions/checkout@v7
-    - name: Use Node.js
-      uses: actions/setup-node@v7
-      with:
-        node-version-file: '.nvmrc'
-    - name: Install dependencies
-      run: npm ci
-      env:
-        DEFAULT_BRANCH: master
-    - run: npm test
-      env:
-        DEFAULT_BRANCH: master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .nvmrc
+      - name: Verify changes and install
+        run: |
+          test "$(git rev-parse HEAD^)" = 7ca12d09032e33385659561db93dbedcbf8a2687
+          test "$(git rev-parse HEAD^^)" = c95211b5f51721ed7dd315acbb2c723ab171f8b7
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/ci_build.yml
+          git diff --check HEAD^^ HEAD^
+          git diff --stat HEAD^^ HEAD^
+          grep -m1 'model name' /proc/cpuinfo
+          node -v
+          npm ci --no-audit --no-fund
+          git diff --exit-code -- js/genome/twobit.js test/testTwobit.js
+      - name: Test both versions with the same 2bit tests
+        run: |
+          git show HEAD^^:js/genome/twobit.js > js/genome/twobit.base.js
+          sed 's@/genome/twobit.js@/genome/twobit.base.js@' test/testTwobit.js > test/testTwobit.base.js
+          npx --no-install mocha --ui tdd test/testTwobit.base.js test/testTwobit.js --grep 'twobit( read| with ambiguity table|$| .bpt)'
+          rm test/testTwobit.base.js
+      - name: Compare synthetic intervals and all nonempty windows in the bundled FASTA
+        run: |
+          node --input-type=module <<'JS'
+          import './test/utils/mockObjects.js'
+          import assert from 'node:assert/strict'
+          import fs from 'node:fs'
+          import Before from './js/genome/twobit.base.js'
+          import After from './js/genome/twobit.js'
+          const url = 'test/data/twobit/foo.2bit'
+          const [base,tip]=[Before,After].map(C=>new C({twoBitURL:url}))
+          const seq=fs.readFileSync(url+'.fa','utf8').trim().split(/\r?\n/).slice(1).join('')
+          let n=0
+          for(let a=0;a<seq.length;a++) for(let b=a+1;b<=seq.length;b++) {
+              const s=seq.slice(a,b)
+              for(const reader of [base,tip])assert.equal(await reader.readSequence('chr1',a,b),s)
+              n++
+          }
+          console.log('FASTA',seq.length,n)
+          let tests=0
+          for(const size of [0,1,2,3,7,8,15,64,1025,65537]) {
+              const list=Array.from({length:size},(_,i)=>({start:7*i+2,end:7*i+4+i%4}))
+              for(let i=0;i<256;i++){
+                  const a=(i*30931)%(size*7+5)
+                  const b=a+(i*103)%331
+                  const old=base._getOverlappingBlocks(a,b,list)
+                  const got=tip._getOverlappingBlocks(a,b,list)
+                  assert.notEqual(list,got)
+                  assert.equal(got.length,old.length)
+                  assert.ok(got.every((v,j)=>v===old[j]))
+                  tests++
+              }
+          }
+          console.log('INTERVALS',tests)
+          JS
+      - name: Fetch UCSC hg38 chr1 on runner only
+        run: |
+          python - <<'PY'
+          import urllib.request as u,struct
+          src='https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.2bit'
+          def read(pos,size):
+              with u.urlopen(u.Request(src,headers={'Range':f'bytes={pos}-{pos+size-1}'}),timeout=90) as r:
+                  print('HTTP',r.status,r.headers.get('Content-Range'))
+                  if r.status==206:assert r.headers['Content-Range'].startswith(f'bytes {pos}-')
+                  elif pos:assert pos<1000000 and len(r.read(pos))==pos
+                  data=r.read(size)
+                  assert len(data)==size
+                  return data
+          index=read(0,32768)
+          endian='<' if struct.unpack_from('<I',index)[0]==0x1a412743 else '>'
+          magic,version,count,_=struct.unpack_from(endian+'4I',index)
+          assert magic==0x1a412743 and version==0
+          offsets={}
+          i=16
+          for _ in range(count):
+              n=index[i]
+              name=index[i+1:i+n+1].decode()
+              offsets[name]=struct.unpack_from(endian+'I',index,i+1+n)[0]
+              i+=5+n
+          pos=offsets['chr1']
+          size=min(v for v in offsets.values() if v>pos)-pos
+          print('INDEX',count,i,pos,size)
+          assert size<100000000 and pos>=i
+          data=read(pos,size)
+          assert struct.unpack_from(endian+'I',data)[0]==248956422
+          with open('chr1.2bit','wb') as f:
+              f.write(index[:i])
+              f.seek(pos)
+              f.write(data)
+          PY
+      - name: Compare reads with warm metadata from hg38 chr1
+        run: |
+          node --input-type=module <<'JS'
+          import './test/utils/mockObjects.js'
+          import assert from 'node:assert/strict'
+          import Before from './js/genome/twobit.base.js'
+          import After from './js/genome/twobit.js'
+          import CachedSequence from './js/genome/cachedSequence.js'
+          const readers=[Before,After].map(C=>new C({twoBitURL:'chr1.2bit',id:'hg38'}))
+          for(const reader of readers) {
+              await reader.init()
+              const rec=await reader.getSequenceRecord('chr1')
+              for(const blocks of [rec.nBlocks,rec.maskBlocks]){
+                  assert.ok(blocks.every((v,i)=>v.end>v.start && (i===0||blocks[i-1].end<=v.start)))
+              }
+              console.log('RECORD',rec.dnaSize,rec.nBlocks.length,rec.maskBlocks.length)
+          }
+          const rec=await readers[0].getSequenceRecord('chr1')
+          const starts=Array.from({length:24},(_,i)=>1000000+(i*17%24)*10500000)
+          const focused=[...rec.nBlocks,...rec.maskBlocks.filter((_,i)=>i%1000===0)]
+          let pairs=0
+          for(const block of focused) for(const a of [block.start,block.end-1,block.end]){
+              for(const blocks of [rec.nBlocks,rec.maskBlocks]) {
+                  const [u,v]=readers.map(r=>r._getOverlappingBlocks(a,a+201,blocks))
+                  assert.ok(u.length===v.length&&u.every((x,i)=>x===v[i]))
+                  pairs++
+              }
+          }
+          console.log('BOUNDARY',focused.length,pairs)
+          const median=xs=>{const a=xs.slice().sort((x,y)=>x-y);return (a[5]+a[6])/2}
+          for(const label of ['direct200','cacheMiss200','cacheHit200','direct100k']){
+              let sink=0
+              const cached=label.startsWith('cache')
+              const run=async r=>{
+                  const cache=cached?new CachedSequence(r):null
+                  if(label==='cacheHit200')await cache.getSequence('chr1',starts[0],starts[0]+200)
+                  const output=[]
+                  const t=performance.now()
+                  for(const a of starts){
+                      const result=cached ? await cache.getSequence('chr1',label==='cacheHit200'?starts[0]:a,(label==='cacheHit200'?starts[0]:a)+200) :
+                        await r.readSequence('chr1',a,a+(label==='direct200'?200:100000))
+                      sink+=result.length
+                      output.push(result)
+                  }
+                  return [performance.now()-t,output]
+              }
+              const times=[[],[]]
+              for(let i=0;i<14;i++){
+                  const pair=[]
+                  for(const k of [i%2,1-i%2]){
+                      const [ms,out]=await run(readers[k])
+                      pair[k]=out
+                      if(i>=2) times[k].push(ms)
+                  }
+                  assert.deepEqual(pair[0],pair[1])
+                  assert.ok(pair[0].every(s=>s.length===(label==='direct100k'?100000:200)))
+              }
+              const [a,b]=times.map(median)
+              console.log('TIMES',label,JSON.stringify(times))
+              console.log('RESULT',label,a,b,(1-b/a)*100,times[0].filter((v,i)=>v>times[1][i]).length,sink)
+          }
+          JS
+      - name: Run repository suite
+        if: always() && hashFiles('node_modules/mocha/package.json') != ''
+        env:
+          DEFAULT_BRANCH: master
+        run: npm test
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .nvmrc
+      - name: Verify changes and install
+        run: |
+          test "$(git rev-parse HEAD^)" = 7ca12d09032e33385659561db93dbedcbf8a2687
+          test "$(git rev-parse HEAD^^)" = c95211b5f51721ed7dd315acbb2c723ab171f8b7
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/ci_build.yml
+          git diff --check HEAD^^ HEAD^
+          git diff --stat HEAD^^ HEAD^
+          grep -m1 'model name' /proc/cpuinfo
+          node -v
+          npm ci --no-audit --no-fund
+          git diff --exit-code -- js/genome/twobit.js test/testTwobit.js
+          google-chrome --version
+          cp dist/igv.esm.js change.js
+          git worktree add --detach upstream HEAD^^
+          cd upstream
+          test "$(git rev-parse HEAD)" = c95211b5f51721ed7dd315acbb2c723ab171f8b7
+          npm ci --no-audit --no-fund
+          git diff --exit-code -- js/genome/twobit.js
+          cp dist/igv.esm.js ../base.js
+      - name: Fetch UCSC hg38 chr1 on runner only
+        run: |
+          python - <<'PY'
+          import urllib.request as u,struct
+          src='https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.2bit'
+          def read(pos,size):
+              with u.urlopen(u.Request(src,headers={'Range':f'bytes={pos}-{pos+size-1}'}),timeout=90) as r:
+                  print('HTTP',r.status,r.headers.get('Content-Range'))
+                  if r.status==206:assert r.headers['Content-Range'].startswith(f'bytes {pos}-')
+                  elif pos:assert pos<1000000 and len(r.read(pos))==pos
+                  data=r.read(size)
+                  assert len(data)==size
+                  return data
+          index=read(0,32768)
+          endian='<' if struct.unpack_from('<I',index)[0]==0x1a412743 else '>'
+          magic,version,count,_=struct.unpack_from(endian+'4I',index)
+          assert magic==0x1a412743 and version==0
+          offsets={}
+          i=16
+          for _ in range(count):
+              n=index[i]
+              name=index[i+1:i+n+1].decode()
+              offsets[name]=struct.unpack_from(endian+'I',index,i+1+n)[0]
+              i+=5+n
+          pos=offsets['chr1']
+          size=min(v for v in offsets.values() if v>pos)-pos
+          print('INDEX',count,i,pos,size)
+          assert size<100000000 and pos>=i
+          data=read(pos,size)
+          assert struct.unpack_from(endian+'I',data)[0]==248956422
+          with open('chr1.2bit','wb') as f:
+              f.write(index[:i])
+              f.seek(pos)
+              f.write(data)
+          PY
+      - name: Exercise the browser sequence track
+        run: |
+          cat > browser.mjs <<'FRONTEND'
+          const report=(kind,data)=>fetch('/report',{method:'POST',body:JSON.stringify({kind,data})})
+          function check(ok,msg){if(!ok)throw Error(msg)}
+          const starts=Array.from({length:24},(_,i)=>1000000+(i*17%24)*10500000)
+          async function build(k){
+              const frame=document.createElement('iframe')
+              frame.width=1110
+              frame.height=300
+              frame.src='/frame'
+              await new Promise(done=>{frame.onload=done;document.body.append(frame)})
+              const w=frame.contentWindow
+              const module=w.document.createElement('script')
+              module.type='module'
+              await new Promise((resolve,reject)=>{
+                  w.ready=resolve
+                  w.failed=reject
+                  module.textContent='import("/'+k+'.js").then(m=>{window.igv=m.default;window.ready()},window.failed)'
+                  w.document.body.append(module)
+              })
+              const config={loadDefaultGenomes:false,showSequence:true,showIdeogram:false,showNavigation:false,
+                  reference:{id:'hg38',twoBitURL:location.origin+'/chr1.2bit',wholeGenomeView:false},
+                  locus:'chr1:200001-200200'}
+              const view=await w.igv.createBrowser(w.document.getElementById('igv'),config)
+              const rec=await view.genome.sequence.getSequenceRecord('chr1')
+              check(rec.maskBlocks.length===331893&&rec.nBlocks.length===168,'Unexpected 2bit data')
+              check(view.genome.loadFailures.length===0,'Reference load failed')
+              const track=view.trackViews.find(t=>t.track.type==='sequence')
+              check(track,'Missing sequence track')
+              await report('READY',[k,w.igv.version(),rec.dnaSize,track.viewports[0].getWidth()])
+              return {view,track}
+          }
+          async function run(){
+              const pair=[await build(0),await build(1)]
+              const move=(view,a)=>view.search('chr1:'+(a+1)+'-'+(a+200))
+              const read=(view,a)=>view.genome.getSequence('chr1',a,a+200)
+              const text=(view,a)=>view.genome.getSequenceInterval('chr1',a,a+200)?.getSequence(a,a+200)
+              const want=[]
+              const pictures=new Set()
+              for(const a of starts){
+                  const outputs=[]
+                  const pixels=[]
+                  for(const {view,track} of pair){
+                      check(await move(view,a),'search failed')
+                      const s=text(view,a)
+                      check(s?.length===200,'incomplete search result '+a)
+                      outputs.push(s)
+                      const canvas=track.viewports[0].canvas
+                      check(canvas?.width>0&&canvas.height>0,'no sequence canvas')
+                      pixels.push(canvas.toDataURL())
+                  }
+                  check(outputs[0]===outputs[1] && pixels[0]===pixels[1],'sequence or pixels differ '+a)
+                  pictures.add(pixels[0])
+                  want.push(outputs[0])
+              }
+              check(pictures.size>12,'insufficient distinct images')
+              await report('MATCH',[want.length,pictures.size])
+              const median=xs=>{const a=xs.slice().sort((x,y)=>x-y);return (a[5]+a[6])/2}
+              let control=2000000
+              for(const [kind,ms] of [['read',0],['search',0],['search',20]]){
+                  const times=[[],[]]
+                  const ranges=new Set()
+                  for(let i=0;i<14;i++){
+                      // A distinct off-screen locus forces cache trimming before each pair.
+                      control+=200000
+                      check(control < 11000000,'unexpected control locus')
+                      for(const k of [i%2,1-i%2]){
+                          const {view}=pair[k]
+                          // The current viewport stays cached. Park it outside all timed windows.
+                          check(await move(view,control),'could not move to the control locus')
+                          check(starts.every(a=>!view.genome.getSequenceInterval('chr1',a,a+200)),'timed locus still cached '+kind+' '+i+' '+k+' at '+control)
+                          await fetch('/reset?ms='+ms).then(r=>r.text())
+                          const values=[]
+                          const t=performance.now()
+                          for(const a of starts){
+                              if(kind==='read')values.push(await read(view,a))
+                              else{
+                                  check(await move(view,a),'search rejected')
+                                  values.push(text(view,a))
+                              }
+                          }
+                          const duration=performance.now()-t
+                          const spans=await fetch('/ranges').then(r=>r.json())
+                          check(spans.length===24,'range count '+kind+' '+JSON.stringify(spans))
+                          ranges.add(JSON.stringify(spans))
+                          check(values.every((s,j)=>s===want[j]),'wrong sequence')
+                          if(i>=2)times[k].push(duration)
+                      }
+                  }
+                  check(ranges.size===1,'requests differ')
+                  const spans=JSON.parse([...ranges][0])
+                  const lengths=spans.map(([a,b])=>b-a+1)
+                  const [a,b]=times.map(median)
+                  await report('TIMES',{kind,ms,times})
+                  await report('RESULT',{kind,ms,a,b,saved:100*(1-b/a),wins:times[0].filter((v,i)=>v>times[1][i]).length,bytes:lengths.reduce((a,b)=>a+b),n:spans.length})
+              }
+              await report('DONE','verified')
+          }
+          run().catch(e=>report('ERROR',String(e)+' '+e.stack))
+          FRONTEND
+          cat > run.mjs <<'SERVER'
+          import http from 'node:http'
+          import fs from 'node:fs'
+          import {spawn} from 'node:child_process'
+          import assert from 'node:assert/strict'
+          
+          const bundles = [fs.readFileSync('base.js'),fs.readFileSync('change.js')]
+          assert.notDeepEqual(bundles[0],bundles[1])
+          const data=fs.readFileSync('chr1.2bit')
+          let delay=0, log=[]
+          const html='<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><body><script type="module" src="/bench.js"></script>'
+          const frame='<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><body style="margin:0"><div id="igv"></div>'
+          const server=http.createServer(async(req,res)=>{
+              const url=new URL(req.url,'http://127.0.0.1')
+              const path=url.pathname
+              res.setHeader('Cache-Control','no-store')
+              if(path==='/'||path==='/frame'){
+                  res.setHeader('Content-Type','text/html')
+                  return res.end(path==='/'?html:frame)
+              }
+              if(path==='/bench.js'||path==='/0.js'||path==='/1.js'){
+                  res.setHeader('Content-Type','application/javascript')
+                  return res.end(path==='/bench.js'?fs.readFileSync('browser.mjs'):bundles[Number(path[1])])
+              }
+              if(path==='/reset'){
+                  delay=Number(url.searchParams.get('ms'))
+                  log=[]
+                  return res.end('ok')
+              }
+              if(path==='/ranges')return res.end(JSON.stringify(log))
+              if(path==='/report' && req.method==='POST'){
+                  let text=''
+                  for await(const chunk of req)text+=chunk
+                  const msg=JSON.parse(text)
+                  console.log(msg.kind,JSON.stringify(msg.data))
+                  res.end('ok')
+                  if(msg.kind==='ERROR'||msg.kind==='DONE'){
+                      process.exitCode=msg.kind==='DONE'?0:1
+                      clearTimeout(timer)
+                      child.kill()
+                      server.close()
+                      server.closeAllConnections()
+                  }
+                  return
+              }
+              if(path==='/chr1.2bit'){
+                  const range=/^bytes=(\d+)-(\d+)$/.exec(req.headers.range||'')
+                  if(!range){res.writeHead(416);return res.end()}
+                  const a=Number(range[1]),b=Math.min(Number(range[2]),data.length-1)
+                  if(b<a){res.writeHead(416);return res.end()}
+                  log.push([a,b])
+                  if(delay)await new Promise(done=>setTimeout(done,delay))
+                  res.writeHead(206,{'Content-Type':'application/octet-stream','Accept-Ranges':'bytes','Content-Range':'bytes '+a+'-'+b+'/'+data.length,'Content-Length':b-a+1})
+                  return res.end(data.subarray(a,b+1))
+              }
+              res.writeHead(404)
+              res.end()
+          })
+          await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
+          const child=spawn('google-chrome',['--headless','--no-first-run','--disable-background-networking','--disable-default-apps','--disable-sync','--window-size=1280,900','--user-data-dir='+process.cwd()+'/browser-profile','http://127.0.0.1:'+server.address().port+'/'],{stdio:'inherit'})
+          process.exitCode=1
+          const timer=setTimeout(()=>{console.error('Browser did not finish');child.kill();server.close();server.closeAllConnections()},270000)
+          child.on('exit',()=>{clearTimeout(timer);server.close();server.closeAllConnections()})
+          SERVER
+          node --check browser.mjs
+          node run.mjs
+  otherGenomes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .nvmrc
+      - name: Verify changes and install
+        run: |
+          test "$(git rev-parse HEAD^)" = 7ca12d09032e33385659561db93dbedcbf8a2687
+          test "$(git rev-parse HEAD^^)" = c95211b5f51721ed7dd315acbb2c723ab171f8b7
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/ci_build.yml
+          git diff --check HEAD^^ HEAD^
+          git diff --stat HEAD^^ HEAD^
+          grep -m1 'model name' /proc/cpuinfo
+          node -v
+          npm ci --no-audit --no-fund
+          git diff --exit-code -- js/genome/twobit.js test/testTwobit.js
+      - name: Test both versions with the same 2bit tests
+        run: |
+          git show HEAD^^:js/genome/twobit.js > js/genome/twobit.base.js
+          sed 's@/genome/twobit.js@/genome/twobit.base.js@' test/testTwobit.js > test/testTwobit.base.js
+          npx --no-install mocha --ui tdd test/testTwobit.base.js test/testTwobit.js --grep 'twobit( read| with ambiguity table|$| .bpt)'
+          rm test/testTwobit.base.js
+      - name: Check block ordering and decode reference windows on runner
+        run: |
+          python <<'PY'
+          import urllib.request as u, struct, json
+          from pathlib import Path
+          for genome in ['sacCer3','dm6']:
+              url=f'https://hgdownload.soe.ucsc.edu/goldenPath/{genome}/bigZips/{genome}.2bit'
+              with u.urlopen(url,timeout=90) as response:
+                  data=response.read(80000000)
+              assert 0<len(data)<80000000
+              endian='<' if struct.unpack_from('<I',data)[0]==0x1a412743 else '>'
+              magic,version,count,_=struct.unpack_from(endian+'4I',data)
+              assert magic==0x1a412743 and version==0 and count<5000
+              print('FILE',genome,count,len(data))
+              Path(genome+'.2bit').write_bytes(data)
+              def nums(pos,n):
+                  return struct.unpack_from(endian+str(n)+'I',data,pos)
+              off=16
+              records={}
+              for i in range(count):
+                  size=data[off]
+                  name=data[off+1:off+1+size].decode()
+                  pos,=nums(off+1+size,1)
+                  off+=size+5
+                  length,=nums(pos,1)
+                  pos+=4
+                  lists=[]
+                  for _ in range(2):
+                      n,=nums(pos,1)
+                      start=nums(pos+4,n)
+                      width=nums(pos+4+4*n,n)
+                      ls=list(zip(start,[a+w for a,w in zip(start,width)]))
+                      assert all(0<=a<b<=length and (not j or ls[j-1][1]<=a) for j,(a,b) in enumerate(ls)),name
+                      lists.append(ls)
+                      pos+=4+8*n
+                  pos+=4
+                  assert pos+(length+3)//4<=len(data)
+                  intervals={(0,min(length,200)),(max(0,length-213),length+11)}
+                  if length>10000:
+                      for j in range(1,11):
+                          a=length*j//11
+                          intervals.add((a,a+197+j))
+                  for ls in lists:
+                      if not ls:continue
+                      for i in sorted({0,len(ls)//2,len(ls)-1}):
+                          for edge in ls[i]:
+                              for a in [max(0,edge-5),edge]:
+                                  if a<length:intervals.add((a,a+47))
+                  windows=[]
+                  for a,b in sorted(intervals):
+                      end=min(length,b)
+                      s=['TCAG'[(data[pos+j//4]>>(6-2*(j%4)))&3] for j in range(a,end)]
+                      for group in [1,0]:
+                          for l,r in lists[group]:
+                              if l>=end:break
+                              if r<=a:continue
+                              for j in range(max(a,l),min(end,r)):
+                                  s[j-a]='N' if not group else s[j-a].lower()
+                      windows.append([a,b,''.join(s)])
+                  records[name]=[length,*map(len,lists),windows]
+              assert len(records)==count
+              print('EXPECT',genome,sum(len(r[3]) for r in records.values()),sum(r[1] for r in records.values()),sum(r[2] for r in records.values()),max(records,key=lambda x:records[x][0]))
+              Path(genome+'.json').write_text(json.dumps(records))
+          PY
+      - name: Compare both readers and time short local reads
+        run: |
+          node --input-type=module <<'JS'
+          import './test/utils/mockObjects.js'
+          import assert from 'node:assert/strict'
+          import fs from 'node:fs'
+          import Before from './js/genome/twobit.base.js'
+          import After from './js/genome/twobit.js'
+          for (const id of ['sacCer3','dm6']) {
+              const records=Object.entries(JSON.parse(fs.readFileSync(id+'.json','utf8')))
+              const readers=[Before,After].map(C=>new C({twoBitURL:id+'.2bit'}))
+              let count=0,letters=0
+              for(const reader of readers)await reader.init()
+              for(const [name,[size,n,m,windows]] of records){
+                  for(const reader of readers){
+                      const rec=await reader.getSequenceRecord(name)
+                      assert.deepEqual([rec.dnaSize,rec.nBlocks.length,rec.maskBlocks.length],[size,n,m])
+                      for(const [start,end,seq] of windows)assert.equal(await reader.readSequence(name,start,end),seq,id+' '+name+' '+start+'-'+end)
+                  }
+                  count+=windows.length
+                  letters+=windows.reduce((a,w)=>a+w[2].length,0)
+              }
+              console.log('MATCH',id,records.length,count,letters)
+              const [name,[size,n,m]]=records.sort((a,b)=>b[1][0]-a[1][0])[0]
+              console.log('RECORD',id,name,size,n,m)
+              for(const label of ['first10kb','distributed','last10kb']){
+                  const starts=Array.from({length:48},(_,i)=>Math.floor((i*17%48)*(label==='distributed'?(size-201):9800)/48)+(label==='last10kb'?size-10000:0))
+                  const samples=[[],[]]
+                  for(let i=0;i<28;i++){
+                      const pair=[]
+                      for(const k of [i%2,1-i%2]){
+                          const s=[]
+                          const start=performance.now()
+                          for (const a of starts)s.push(await readers[k].readSequence(name,a,a+200))
+                          const ms=performance.now()-start
+                          if(i>=4)samples[k].push(ms)
+                          pair[k]=s
+                      }
+                      assert.deepEqual(pair[0],pair[1])
+                      assert.ok(pair[1].every(x=>x.length===200))
+                  }
+                  const [a,b]=samples.map(ns=>{const v=ns.slice().sort((x,y)=>x-y);return (v[11]+v[12])/2})
+                  console.log('TIMES',id,label,JSON.stringify(samples))
+                  console.log('RESULT',id,label,a,b,100*(1-b/a),samples[0].filter((v,i)=>v>samples[1][i]).length)
+              }
+          }
+          JS
