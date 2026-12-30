@@ -1,22 +1,170 @@
-name: Build Status
-
-on: [push, pull_request]
-
+name: Count valid 2bit block array accesses for cached and direct hg38 queries
+on:
+  push:
+    branches: ['verify/twobit-counts-fafcbef']
+permissions:
+  contents: read
 jobs:
-  build:
-
-    runs-on: ubuntu-latest
-
+  reader:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
     steps:
-    - uses: actions/checkout@v7
-    - name: Use Node.js
-      uses: actions/setup-node@v7
-      with:
-        node-version-file: '.nvmrc'
-    - name: Install dependencies
-      run: npm ci
-      env:
-        DEFAULT_BRANCH: master
-    - run: npm test
-      env:
-        DEFAULT_BRANCH: master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .nvmrc
+      - name: Verify changes and install
+        run: |
+          test "$(git rev-parse HEAD^)" = fafcbef63e7276c4408de7815439a044fefa274e
+          test "$(git rev-parse HEAD^^)" = 6d3174a970ac5bb3e09a1c7d811bb3eaf5676943
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/ci_build.yml
+          git diff --check HEAD^^ HEAD^
+          git diff --stat HEAD^^ HEAD^
+          grep -m1 'model name' /proc/cpuinfo
+          node -v
+          npm ci --no-audit --no-fund
+          git diff --exit-code -- js/genome/twobit.js test/testTwobit.js
+      - name: Fetch UCSC hg38 chr1 on runner only
+        run: |
+          python - <<'PY'
+          import urllib.request as u,struct
+          src='https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.2bit'
+          def read(pos,size):
+              with u.urlopen(u.Request(src,headers={'Range':f'bytes={pos}-{pos+size-1}'}),timeout=90) as r:
+                  print('HTTP',r.status,r.headers.get('Content-Range'))
+                  if r.status==206:assert r.headers['Content-Range'].startswith(f'bytes {pos}-')
+                  elif pos:assert pos<1000000 and len(r.read(pos))==pos
+                  data=r.read(size)
+                  assert len(data)==size
+                  return data
+          index=read(0,32768)
+          endian='<' if struct.unpack_from('<I',index)[0]==0x1a412743 else '>'
+          magic,version,count,_=struct.unpack_from(endian+'4I',index)
+          assert magic==0x1a412743 and version==0
+          offsets={}
+          i=16
+          for _ in range(count):
+              n=index[i]
+              name=index[i+1:i+n+1].decode()
+              offsets[name]=struct.unpack_from(endian+'I',index,i+1+n)[0]
+              i+=5+n
+          pos=offsets['chr1']
+          size=min(v for v in offsets.values() if v>pos)-pos
+          print('INDEX',count,i,pos,size)
+          assert size<100000000 and pos>=i
+          data=read(pos,size)
+          assert struct.unpack_from(endian+'I',data)[0]==248956422
+          with open('chr1.2bit','wb') as f:
+              f.write(index[:i])
+              f.seek(pos)
+              f.write(data)
+          PY
+      - name: Compare metadata reads without collecting timings
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          git show HEAD^^:js/genome/twobit.js > js/genome/twobit.base.js
+          node --input-type=module <<'JS'
+          import './test/utils/mockObjects.js'
+          import assert from 'node:assert/strict'
+          import Before from './js/genome/twobit.base.js'
+          import After from './js/genome/twobit.js'
+          import CachedSequence from './js/genome/cachedSequence.js'
+          
+          const chr='chr1'
+          const starts=Array.from({length:24},(_,i)=>1000000+(i*17%24)*10500000)
+          const size=248956422
+          const readers=[Before,After].map(Reader=>new Reader({twoBitURL:'chr1.2bit',id:'hg38'}))
+          const records=[]
+          const probes=[]
+          const caches=[]
+          const calls=[]
+          for (const [k,reader] of readers.entries()){
+              await reader.init()
+              const rec=await reader.getSequenceRecord(chr)
+              assert.equal(rec.dnaSize,size)
+              const blocks=[rec.nBlocks,rec.maskBlocks]
+              assert.deepEqual(blocks.map(x=>x.length),[168,331893])
+              for(const g of blocks){
+                  assert(g.every((b,i)=>0<=b.start && b.start<b.end && b.end<=size && (!i || g[i-1].end<=b.start)))
+                  g.forEach(Object.freeze)
+                  Object.freeze(g)
+              }
+              records.push(blocks)
+              const hits=[0,0]
+              probes.push(hits)
+              const wrapped=blocks.map((g,i)=>new Proxy(g,{
+                  get(target,key,receiver) {
+                      if(typeof key==='string' && Number.isInteger(+key) && +key>=0 && +key<target.length) hits[i]++
+                      return Reflect.get(target,key,receiver)
+                  }
+              }))
+              rec.nBlocks=wrapped[0]
+              rec.maskBlocks=wrapped[1]
+              assert.equal(await reader.getSequenceRecord(chr),rec)
+              const raw=reader.readSequence.bind(reader)
+              calls.push([])
+              reader.readSequence=async (id,a,b)=>{
+                  assert.equal(id,chr)
+                  const seq=await raw(id,a,b)
+                  calls[k].push([a,b,seq.length])
+                  return seq
+              }
+              caches.push(new CachedSequence(reader))
+          }
+          assert.deepEqual(records[0],records[1])
+          const bins=records[0]
+          console.log('DATA',size,bins.map(x=>x.length))
+          function checkBounds(a,b,got){
+              for(const [j,blocks] of bins.entries()){
+                  const stop=blocks.findIndex(x=>x.start>b)
+                  const prefix=stop<0 ? blocks.length : stop+1
+                  assert.equal(got[0][j],prefix)
+                  const intersect=blocks.reduce((n,x)=>n+Number(x.end>a && x.start<b),0)
+                  const cap=Math.ceil(Math.log2(blocks.length+1))+1+intersect
+                  assert(got[1][j]<=cap && got[1][j]>0)
+              }
+          }
+          const direct=new Map()
+          for(const [kind,loci] of [['direct',starts],['cached',starts],['edges',[0,size-200]]]){
+              const totals=[[0,0],[0,0]]
+              const counts=[[],[]]
+              let bases=0
+              for(const x of loci){
+                  for(const p of probes) p.fill(0)
+                  for(const c of calls) c.length=0
+                  const results=await Promise.all(readers.map((r,k)=>kind==='cached'?caches[k].getSequence(chr,x,x+200):r.readSequence(chr,x,x+200)))
+                  const got=probes.map(a=>[...a])
+                  assert.equal(results[0],results[1])
+                  assert.equal(results[0].length,200)
+                  assert.deepEqual(calls[0],calls[1])
+                  assert.equal(calls[0].length,1)
+                  const [a,b,n]=calls[0][0]
+                  assert.equal(n,kind==='cached'?100000:200)
+                  assert(a<=x && b>=x+200 && b-a===n)
+                  bases+=n
+                  checkBounds(a,b,got)
+                  if(kind==='direct') direct.set(x,results[0])
+                  if(kind==='cached'){
+                      assert.equal(results[0],direct.get(x))
+                      for(const cache of caches)assert.equal(await cache.getSequence(chr,x,x+200),direct.get(x))
+                      assert.deepEqual(probes,got)
+                      assert(calls.every(c=>c.length===1))
+                  }
+                  for(let k=0;k<2;k++){
+                      for(let j=0;j<2;j++)totals[k][j]+=got[k][j]
+                      counts[k].push(got[k][0]+got[k][1])
+                  }
+                  console.log('QUERY',kind,x,JSON.stringify({a,b,n,got}))
+              }
+              const sums=totals.map(([u,v])=>u+v)
+              if(kind!=='edges')assert(sums[1]<sums[0])
+              console.log('SUMMARY',kind,JSON.stringify({bases,totals,sums,min:counts.map(a=>Math.min(...a)),max:counts.map(a=>Math.max(...a))}))
+          }
+          console.log('PASS 24 direct, 24 cached misses, 24 immediate hits and 2 edge windows per reader, identical sequences')
+          console.log('COUNTS valid numeric element reads from the two cached block arrays only. Not bytes, timings or all operations.')
+          JS
+          git diff --exit-code HEAD -- js/genome/twobit.js js/genome/cachedSequence.js test/testTwobit.js
