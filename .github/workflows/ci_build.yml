@@ -1,22 +1,306 @@
-name: Build Status
-
-on: [push, pull_request]
-
+name: Compare minified ESM bundles on 24 hg38 chr1 windows in three browsers
+on:
+  push:
+    branches: ['verify/twobit-minified-6d3174a']
+permissions:
+  contents: read
 jobs:
-  build:
-
-    runs-on: ubuntu-latest
-
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
     steps:
-    - uses: actions/checkout@v7
-    - name: Use Node.js
-      uses: actions/setup-node@v7
-      with:
-        node-version-file: '.nvmrc'
-    - name: Install dependencies
-      run: npm ci
-      env:
-        DEFAULT_BRANCH: master
-    - run: npm test
-      env:
-        DEFAULT_BRANCH: master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .nvmrc
+      - name: Verify changes and install
+        run: |
+          test "$(git rev-parse HEAD^)" = fafcbef63e7276c4408de7815439a044fefa274e
+          test "$(git rev-parse HEAD^^)" = 6d3174a970ac5bb3e09a1c7d811bb3eaf5676943
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/ci_build.yml
+          git diff --check HEAD^^ HEAD^
+          git diff --stat HEAD^^ HEAD^
+          grep -m1 'model name' /proc/cpuinfo
+          node -v
+          npm ci --no-audit --no-fund
+          git diff --exit-code -- js/genome/twobit.js test/testTwobit.js
+          git fetch --no-tags --depth=2 origin refs/heads/verify/twobit-masked-n-7ca12d0
+          test "$(git rev-parse FETCH_HEAD^)" = 7ca12d09032e33385659561db93dbedcbf8a2687
+          git worktree add --detach sliced HEAD^^
+          git show FETCH_HEAD^:js/genome/twobit.js > sliced/js/genome/twobit.js
+          echo "SLICE $(git -C sliced rev-parse HEAD) plus $(git rev-parse FETCH_HEAD^:js/genome/twobit.js)"
+          test "$(git -C sliced diff --name-only)" = js/genome/twobit.js
+          (cd sliced && npm ci --no-audit --no-fund)
+          git show FETCH_HEAD^:js/genome/twobit.js | cmp - sliced/js/genome/twobit.js
+          git diff --exit-code HEAD^^ HEAD^ -- js/browser.js js/session/flattenPanels.js test/testSessionPanels.js
+          git worktree add --detach upstream HEAD^^
+          cd upstream
+          test "$(git rev-parse HEAD)" = 6d3174a970ac5bb3e09a1c7d811bb3eaf5676943
+          npm ci --no-audit --no-fund
+          git diff --exit-code -- js/genome/twobit.js
+      - name: Install Playwright outside all source trees
+        run: |
+          npm install --no-save --prefix browser-tools --ignore-scripts --no-audit --no-fund playwright@1.66.1
+          browser-tools/node_modules/.bin/playwright install --with-deps chromium firefox webkit
+      - name: Fetch UCSC hg38 chr1 on runner only
+        run: |
+          python - <<'PY'
+          import urllib.request as u,struct
+          src='https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.2bit'
+          def read(pos,size):
+              with u.urlopen(u.Request(src,headers={'Range':f'bytes={pos}-{pos+size-1}'}),timeout=90) as r:
+                  print('HTTP',r.status,r.headers.get('Content-Range'))
+                  if r.status==206:assert r.headers['Content-Range'].startswith(f'bytes {pos}-')
+                  elif pos:assert pos<1000000 and len(r.read(pos))==pos
+                  data=r.read(size)
+                  assert len(data)==size
+                  return data
+          index=read(0,32768)
+          endian='<' if struct.unpack_from('<I',index)[0]==0x1a412743 else '>'
+          magic,version,count,_=struct.unpack_from(endian+'4I',index)
+          assert magic==0x1a412743 and version==0
+          offsets={}
+          i=16
+          for _ in range(count):
+              n=index[i]
+              name=index[i+1:i+n+1].decode()
+              offsets[name]=struct.unpack_from(endian+'I',index,i+1+n)[0]
+              i+=5+n
+          pos=offsets['chr1']
+          size=min(v for v in offsets.values() if v>pos)-pos
+          print('INDEX',count,i,pos,size)
+          assert size<100000000 and pos>=i
+          data=read(pos,size)
+          assert struct.unpack_from(endian+'I',data)[0]==248956422
+          with open('chr1.2bit','wb') as f:
+              f.write(index[:i])
+              f.seek(pos)
+              f.write(data)
+          PY
+      - name: Exercise the browser sequence track
+        run: |
+          cat > browser.mjs <<'FRONTEND'
+          const report=(kind,data)=>fetch('/report',{method:'POST',body:JSON.stringify({kind,data})})
+          function check(ok,msg){if(!ok)throw Error(msg)}
+          const starts=Array.from({length:24},(_,i)=>1000000+(i*17%24)*10500000)
+          async function build(k){
+              const frame=document.createElement('iframe')
+              frame.width=1110
+              frame.height=300
+              frame.src='/frame'
+              await new Promise(done=>{frame.onload=done;document.body.append(frame)})
+              const w=frame.contentWindow
+              const module=w.document.createElement('script')
+              module.type='module'
+              await new Promise((resolve,reject)=>{
+                  w.ready=resolve
+                  w.failed=reject
+                  module.textContent='import("/'+k+'/dist/igv.esm.min.js").then(m=>{window.igv=m.default;window.ready()},window.failed)'
+                  w.document.body.append(module)
+              })
+              const config={loadDefaultGenomes:false,showSequence:true,showIdeogram:false,showNavigation:false,
+                  reference:{id:'hg38',twoBitURL:location.origin+'/chr1.2bit',wholeGenomeView:false},
+                  locus:'chr1:200001-200200',
+                  tracks:[{type:'panel', name:'Desktop reference panel', height:90,
+                      tracks:[{type:'sequence',name:'Desktop reference',order:45,removable:false}]}]}
+              const view=await w.igv.createBrowser(w.document.getElementById('igv'),config)
+              const rec=await view.genome.sequence.getSequenceRecord('chr1')
+              const before=JSON.stringify([rec.nBlocks,rec.maskBlocks])
+              check(rec.maskBlocks.length===331893&&rec.nBlocks.length===168,'Unexpected 2bit data')
+              check(view.genome.loadFailures.length===0,'Reference load failed')
+              const track=view.trackViews.find(t=>t.track.type==='sequence')
+              check(track,'Missing sequence track')
+              const seqTracks=view.trackViews.filter(t=>t.track.type==='sequence')
+              const meta=[k,seqTracks.length,track.track.name,track.track.order]
+              await report('DESKTOP',meta)
+              check(seqTracks.length===1 && meta[2]==='Desktop reference' && meta[3]===1,'Panel sequence was not restored: '+JSON.stringify(meta))
+              await report('READY',[k,w.igv.version(),rec.dnaSize,track.viewports[0].getWidth()])
+              return {view,track,rec,before}
+          }
+          async function run(){
+              const pair=[await build(0),await build(1),await build(2)]
+              const move=(view,a)=>view.search('chr1:'+(a+1)+'-'+(a+200))
+              const read=(view,a)=>view.genome.getSequence('chr1',a,a+200)
+              const text=(view,a)=>view.genome.getSequenceInterval('chr1',a,a+200)?.getSequence(a,a+200)
+              const want=[]
+              const pictures=new Set()
+              for(const a of starts){
+                  const outputs=[]
+                  const pixels=[]
+                  for(const {view,track} of pair){
+                      check(await move(view,a),'search failed')
+                      const s=text(view,a)
+                      check(s?.length===200,'incomplete search result '+a)
+                      outputs.push(s)
+                      const canvas=track.viewports[0].canvas
+                      check(canvas?.width>0&&canvas.height>0,'no sequence canvas')
+                      pixels.push(canvas.toDataURL())
+                  }
+                  check(new Set(outputs).size===1 && new Set(pixels).size===1,'sequence or pixels differ '+a)
+                  pictures.add(pixels[0])
+                  want.push(outputs[0])
+              }
+              check(pictures.size>12,'insufficient distinct images')
+              await report('MATCH',[want.length,pictures.size])
+              const median=xs=>{const a=xs.slice().sort((x,y)=>x-y);return (a[5]+a[6])/2}
+              let control=2000000
+              for(const [kind,ms] of [['read',0],['search',0],['read',20],['search',20]]){
+                  const times=[[],[],[]]
+                  const ranges=new Set()
+                  for(let i=0;i<14;i++){
+                      // A distinct off-screen locus forces cache trimming before each pair.
+                      control+=150000
+                      check(control < 11000000,'unexpected control locus')
+                      for(const k of [[0,1,2],[2,1,0],[1,2,0],[0,2,1],[2,0,1],[1,0,2]][i%6]){
+                          const {view}=pair[k]
+                          // The current viewport stays cached. Park it outside all timed windows.
+                          check(await move(view,control),'could not move to the control locus')
+                          check(starts.every(a=>!view.genome.getSequenceInterval('chr1',a,a+200)),'timed locus still cached '+kind+' '+i+' '+k+' at '+control)
+                          await fetch('/reset?ms='+ms).then(r=>r.text())
+                          const values=[]
+                          const t=performance.now()
+                          for(const a of starts){
+                              if(kind==='read')values.push(await read(view,a))
+                              else{
+                                  check(await move(view,a),'search rejected')
+                                  values.push(text(view,a))
+                              }
+                          }
+                          const duration=performance.now()-t
+                          const spans=await fetch('/ranges').then(r=>r.json())
+                          check(spans.length===24,'range count '+kind+' '+JSON.stringify(spans))
+                          ranges.add(JSON.stringify(spans))
+                          check(values.every((s,j)=>s===want[j]),'wrong sequence')
+                          if(i>=2)times[k].push(duration)
+                      }
+                  }
+                  check(ranges.size===1,'requests differ')
+                  const spans=JSON.parse([...ranges][0])
+                  const lengths=spans.map(([a,b])=>b-a+1)
+                  const [a,b,c]=times.map(median)
+                  const gain=(x,y)=>x.map((v,j)=>100*(1-y[j]/v))
+                  const ac=gain(times[0],times[2]),bc=gain(times[1],times[2])
+                  await report('TIMES',{kind,ms,times})
+                  await report('RESULT',{kind,ms,a,b,c,ac:median(ac),bc:median(bc),wins:[ac,bc].map(t=>t.filter(x=>x>0).length),bytes:lengths.reduce((a,b)=>a+b),n:spans.length})
+              }
+              for (const {view,rec,before} of pair){
+                  const again=await view.genome.sequence.getSequenceRecord('chr1')
+                  check(again===rec && JSON.stringify([again.nBlocks,again.maskBlocks])===before,'cached block tables changed')
+              }
+              await report('DONE','all three cached block tables unchanged')
+          }
+          run().catch(e=>report('ERROR',String(e)+' '+e.stack))
+          FRONTEND
+          cat > run.mjs <<'SERVER'
+          import http from 'node:http'
+          import fs from 'node:fs'
+          import * as pw from './browser-tools/node_modules/playwright/index.mjs'
+          import assert from 'node:assert/strict'
+          
+          const roots=['upstream','sliced','.']
+          const requests=[new Set(),new Set(),new Set()]
+          const sources=new Map()
+          for (const [k,root] of roots.entries()) {
+              const file=root+'/dist/igv.esm.min.js'
+              assert.ok(fs.statSync(file).size>100000)
+              const map=JSON.parse(fs.readFileSync(file+'.map','utf8'))
+              const idx=map.sources.findIndex(path=>path.endsWith('js/genome/twobit.js'))
+              assert.ok(idx>=0)
+              const original=fs.readFileSync(root+'/js/genome/twobit.js','utf8')
+              const embedded=map.sourcesContent[idx]
+              assert.equal(embedded.trim()===original.trim(),true,'bundled source mismatch '+root)
+              console.log('BUNDLE',root,file,fs.statSync(file).size,map.sources[idx],embedded.includes('firstBlockEndingAfter'))
+              sources.set('/'+k+'/dist/igv.esm.min.js',file)
+          }
+          const files=roots.map(r=>fs.readFileSync(r+'/dist/igv.esm.min.js'))
+          assert.notDeepEqual(files[0],files[1])
+          assert.notDeepEqual(files[1],files[2])
+          assert.notDeepEqual(files[0],files[2])
+          let done,errors=[]
+          const reportDone=new Promise(resolve=>{done=resolve})
+          const data=fs.readFileSync('chr1.2bit')
+          let delay=0, log=[]
+          const html='<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><body><script type="module" src="/bench.js"></script>'
+          const frame='<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><body style="margin:0"><div id="igv"></div>'
+          const server=http.createServer(async(req,res)=>{
+              const url=new URL(req.url,'http://127.0.0.1')
+              const path=url.pathname
+              res.setHeader('Cache-Control','no-store')
+              if(path==='/'||path==='/frame'){
+                  res.setHeader('Content-Type','text/html')
+                  return res.end(path==='/'?html:frame)
+              }
+              if(path==='/bench.js'||sources.has(path)){
+                  res.setHeader('Content-Type','application/javascript')
+                  if(path==='/bench.js')return res.end(fs.readFileSync('browser.mjs'))
+                  requests[Number(path[1])].add(path.slice(2))
+                  return res.end(fs.readFileSync(sources.get(path)))
+              }
+              if(path==='/reset'){
+                  delay=Number(url.searchParams.get('ms'))
+                  log=[]
+                  return res.end('ok')
+              }
+              if(path==='/ranges')return res.end(JSON.stringify(log))
+              if(path==='/report' && req.method==='POST'){
+                  let text=''
+                  for await(const chunk of req)text+=chunk
+                  const msg=JSON.parse(text)
+                  console.log(msg.kind,JSON.stringify(msg.data))
+                  res.end('ok')
+                  if(msg.kind==='ERROR'||msg.kind==='DONE'){
+                      done(msg.kind)
+                  }
+                  return
+              }
+              if(path==='/chr1.2bit'){
+                  const range=/^bytes=(\d+)-(\d+)$/.exec(req.headers.range||'')
+                  if(!range){res.writeHead(416);return res.end()}
+                  const a=Number(range[1]),b=Math.min(Number(range[2]),data.length-1)
+                  if(b<a){res.writeHead(416);return res.end()}
+                  log.push([a,b])
+                  if(delay)await new Promise(done=>setTimeout(done,delay))
+                  res.writeHead(206,{'Content-Type':'application/octet-stream','Accept-Ranges':'bytes','Content-Range':'bytes '+a+'-'+b+'/'+data.length,'Content-Length':b-a+1})
+                  return res.end(data.subarray(a,b+1))
+              }
+              res.writeHead(404)
+              res.end()
+          })
+          await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
+          const engine=process.argv[2]
+          assert.ok(['chromium','firefox','webkit'].includes(engine))
+          const browser=await pw[engine].launch({headless:true})
+          console.log('BROWSER',engine,browser.version())
+          try{
+              const page=await browser.newPage({viewport:{width:1280,height:1080}, deviceScaleFactor:1})
+              page.on('pageerror',err=>{console.log('PAGEERROR',String(err).slice(0,200));errors.push(err)})
+              page.on('response',r=>{if(r.status()>=400)console.log('HTTPERROR',r.status(),r.url().slice(0,150))})
+              page.on('crash',()=>done('CRASH'))
+              const limit=setTimeout(()=>done('TIMEOUT'),325000)
+              await page.goto('http://127.0.0.1:'+server.address().port+'/',{waitUntil:'domcontentloaded'})
+              const result=await reportDone
+              clearTimeout(limit)
+              assert.equal(result,'DONE')
+              assert.equal(errors.length,0)
+              for(const req of requests){
+                  assert.deepEqual([...req],['/dist/igv.esm.min.js'])
+              }
+              console.log('MINIFIED',engine,requests.map(s=>[...s]))
+          } finally {
+              await browser.close()
+              server.close()
+              server.closeAllConnections()
+          }
+          SERVER
+          node --check browser.mjs
+          node --check run.mjs
+          result=0
+          for browser in chromium firefox webkit; do
+            echo "ENGINE $browser"
+            node run.mjs "$browser" || result=1
+          done
+          git diff --exit-code HEAD -- js/genome/twobit.js test/testTwobit.js
+          exit "$result"
