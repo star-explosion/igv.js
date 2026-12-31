@@ -1,22 +1,261 @@
-name: Build Status
-
-on: [push, pull_request]
-
+name: Compare four local 2bit loci with a separate FASTA reference
+on:
+  push:
+    branches: ['verify/twobit-local-iupac-7825321']
+permissions:
+  contents: read
 jobs:
-  build:
-
-    runs-on: ubuntu-latest
-
+  browser:
+    if: github.repository == 'star-explosion/igv.js'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-    - uses: actions/checkout@v7
-    - name: Use Node.js
-      uses: actions/setup-node@v7
-      with:
-        node-version-file: '.nvmrc'
-    - name: Install dependencies
-      run: npm ci
-      env:
-        DEFAULT_BRANCH: master
-    - run: npm test
-      env:
-        DEFAULT_BRANCH: master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1be79b99ba3c4d818c984f2066b7212d3988856e
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .nvmrc
+      - name: Verify changes and install
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 1be79b99ba3c4d818c984f2066b7212d3988856e
+          test "$(git rev-parse HEAD^)" = 7825321d8e227cfc75024a71d1ab97d2acbd305a
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'js/genome/twobit.js\ntest/testTwobit.js')"
+          grep -m1 'model name' /proc/cpuinfo
+          node -v
+          npm ci --no-audit --no-fund
+          git diff --exit-code -- js/genome/twobit.js test/testTwobit.js
+          git worktree add --detach upstream HEAD^
+          (cd upstream && npm ci --no-audit --no-fund && git diff --exit-code -- js/genome/twobit.js)
+      - name: Install Playwright outside all source trees
+        run: |
+          npm install --no-save --prefix browser-tools --ignore-scripts --no-audit --no-fund playwright@1.66.1 pngjs@7.0.0
+          browser-tools/node_modules/.bin/playwright install --with-deps chromium firefox webkit
+      - name: Fetch UCSC hg38 chr1 on runner only
+        run: |
+          python - <<'PY'
+          import urllib.request as u,struct
+          src='https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.2bit'
+          def read(pos,size):
+              with u.urlopen(u.Request(src,headers={'Range':f'bytes={pos}-{pos+size-1}'}),timeout=90) as r:
+                  print('HTTP',r.status,r.headers.get('Content-Range'))
+                  if r.status==206:assert r.headers['Content-Range'].startswith(f'bytes {pos}-')
+                  elif pos:assert pos<1000000 and len(r.read(pos))==pos
+                  data=r.read(size)
+                  assert len(data)==size
+                  return data
+          index=read(0,32768)
+          endian='<' if struct.unpack_from('<I',index)[0]==0x1a412743 else '>'
+          magic,version,count,_=struct.unpack_from(endian+'4I',index)
+          assert magic==0x1a412743 and version==0
+          offsets={}
+          i=16
+          for _ in range(count):
+              n=index[i]
+              name=index[i+1:i+n+1].decode()
+              offsets[name]=struct.unpack_from(endian+'I',index,i+1+n)[0]
+              i+=5+n
+          pos=offsets['chr1']
+          size=min(v for v in offsets.values() if v>pos)-pos
+          print('INDEX',count,i,pos,size)
+          assert size<100000000 and pos>=i
+          data=read(pos,size)
+          assert struct.unpack_from(endian+'I',data)[0]==248956422
+          with open('chr1.2bit','wb') as f:
+              f.write(index[:i])
+              f.seek(pos)
+              f.write(data)
+          PY
+      - name: Retrieve the matching UCSC FASTA as an independent reference
+        run: |
+          python - <<'PY'
+          import gzip, urllib.request
+          from pathlib import Path
+          src="https://hgdownload.soe.ucsc.edu/goldenPath/hg38/chromosomes/chr1.fa.gz"
+          with urllib.request.urlopen(src,timeout=120) as res, gzip.GzipFile(fileobj=res) as fa:
+              print("FASTA",res.status,res.url,res.headers.get("Last-Modified"))
+              assert fa.readline().strip().split()[0]==b'>chr1'
+              seq=fa.read(260000000).replace(b'\n',b'').replace(b'\r',b'')
+          print("REFERENCE length, uppercase N, lowercase n, lower a, ambiguity positions",len(seq),seq.count(b'N'),seq.count(b'n'),seq.count(b'a'),chr(seq[248752513]),chr(seq[248755121]))
+          assert len(seq)==248956422 and seq.count(b'a')>0
+          Path('chr1.dna').write_bytes(seq)
+          PY
+      - name: Four loci in two real browser processes per engine
+        run: |
+          cat > compare.mjs <<'JS'
+          import assert from 'node:assert/strict'
+          import fs from 'node:fs'
+          import * as pw from './browser-tools/node_modules/playwright/index.mjs'
+          import png from './browser-tools/node_modules/pngjs/lib/png.js'
+          const {strictEqual:eq}=assert
+          const fasta=fs.readFileSync('chr1.dna')
+          eq(fasta.length,248956422)
+          const width=120
+          const truth=a=>fasta.toString('ascii',a,a+width)
+          const park=[4500000,9000000,137000000,198000000]
+          const step=Array.from({length:24},(_,i)=>1000000+(i*17%24)*10500000)
+          const jumps=Array.from({length:6},(_,i)=>step.slice(4*i,4*i+4))
+          const near=Array.from({length:6},(_,i)=>park.map((x,j)=>x+(i+1)*(j%2===0?1:-1)*80))
+          const edge=[[9950,248752453,248755061,248946360],[248755061,9950,248946360,248752453]]
+          console.log('ORACLE',edge[0].map(a=>[a,truth(a)[60],truth(a).length]))
+          const roots=['upstream','.']
+          const bundles=roots.map((root,k)=>{
+              const path=root+'/dist/igv.esm.min.js'
+              const map=JSON.parse(fs.readFileSync(path+'.map','utf8'))
+              const i=map.sources.findIndex(s=>s.endsWith('js/genome/twobit.js'))
+              assert.ok(i>=0)
+              const text=fs.readFileSync(root+'/js/genome/twobit.js','utf8')
+              eq(text.trim()===map.sourcesContent[i].trim(),true)
+              eq(text.includes('firstBlockEndingAfter'),Boolean(k))
+              console.log('BUNDLE',k,fs.statSync(path).size,map.sources[i])
+              return fs.readFileSync(path)
+          })
+          const median=a=>{const b=a.slice().sort((x,y)=>x-y);return (b[(b.length-1)>>1]+b[b.length>>1])/2}
+          const parse=x=>png.PNG.sync.read(Buffer.from(x.split(',')[1],'base64'))
+          function checkPixels(x,y){
+              if(x===y)return
+              const a=parse(x),b=parse(y)
+              eq(a.width,b.width);eq(a.height,b.height)
+              eq(a.data.equals(b.data),true)
+          }
+          const base='http://127.0.0.1:7413'
+          const host='<!doctype html><meta charset=utf-8><link rel=icon href="data:,"><body style="margin:0"><input id="file" type="file" hidden><div id="igv"></div>'
+          async function newPage(browser,k,errors,id="hg38"){
+              const page=await browser.newPage({viewport:{width:1440,height:480},deviceScaleFactor:1})
+              page.on('pageerror',e=>{errors.push(e);console.error('PAGEERROR',String(e).slice(0,120))})
+              await page.route('**/*',route=>{
+                  const url=route.request().url()
+                  if(url===base+'/')return route.fulfill({status:200,contentType:'text/html',body:host})
+                  if(url===base+'/bundle.js')return route.fulfill({status:200,contentType:'application/javascript',body:bundles[k]})
+                  console.log('Unexpected request',url.slice(0,110))
+                  return route.abort()
+              })
+              await page.goto(base+'/')
+              await page.setInputFiles('#file','chr1.2bit')
+              await page.evaluate(async({park,width,id})=>{
+                  const check=(test,msg)=>{if(!test)throw Error(msg)}
+                  const igv=(await import('/bundle.js')).default
+                  const file=document.querySelector('input').files[0]
+                  check(file instanceof File && file.size>60000000,'File unavailable')
+                  const loci=pos=>pos.map(a=>'chr1:'+(a+1)+'-'+(a+width)).join(' ')
+                  const browser=await igv.createBrowser(document.getElementById('igv'),{
+                      loadDefaultGenomes:false,showSequence:true,showIdeogram:false,showNavigation:false,
+                      reference:{id,twoBitURL:file,wholeGenomeView:false},locus:loci(park),
+                      tracks:[{type:'panel',name:'Desktop reference panel',height:90,
+                        tracks:[{type:'sequence',name:'Desktop reference',order:45,removable:false}]}]})
+                  const track=browser.trackViews.find(t=>t.track.type==='sequence')
+                  const seq=browser.genome.sequence
+                  const rec=await seq.getSequenceRecord('chr1')
+                  check(rec.nBlocks.length===168 && rec.maskBlocks.length===331893,'bad metadata')
+                  check(browser.genome.loadFailures.length===0,'file failed')
+                  const original=JSON.stringify([rec.nBlocks,rec.maskBlocks])
+                  const text=a=>browser.genome.getSequenceInterval('chr1',a,a+width)?.getSequence(a,a+width)
+                  window.run=async({positions,validate,hot})=>{
+                      check(document.visibilityState==='visible' && window===window.top,'hidden')
+                      check(await browser.search(loci(park)),'parking failed')
+                      check(park.every(a=>text(a)?.length===width),'park not loaded')
+                      const out=[],pics=[]
+                      const start=performance.now()
+                      for(const pos of positions){
+                          if(validate && hot!==null)check(pos.every(a=>!!text(a)===hot),'unexpected hit state')
+                          check(await browser.search(loci(pos)),'missing locus')
+                          check(browser.referenceFrameList.length===4 && track.viewports.length===4,'not four panels')
+                          out.push(pos.map(text))
+                          if(validate)for(const [j,vp] of track.viewports.entries()){
+                              const rf=browser.referenceFrameList[j]
+                              check(Math.abs(rf.start-pos[j])<1,'panel start')
+                              const c=vp.canvas
+                              check(c?.width>0 && c.height>0,'canvas unavailable')
+                              pics.push(c.toDataURL())
+                          }
+                      }
+                      return {ms:performance.now()-start,out,pics}
+                  }
+                  window.done=async()=>{check(rec===await seq.getSequenceRecord('chr1')&&original===JSON.stringify([rec.nBlocks,rec.maskBlocks]),'record changed');igv.removeBrowser(browser)}
+              },{park,width,id})
+              return page
+          }
+          const doRun=(page,positions,validate,hot)=>page.evaluate(opt=>window.run(opt),{positions,validate,hot})
+          // UCSC marks both ambiguity sites as lowercase n. The reader never
+          // emits masked n and hg38 restores two IUPAC symbols from its lookup.
+          const codes=new Map([[248752513,'M'],[248755121,'R']])
+          for(const a of codes.keys())eq(truth(a)[0],'n')
+          function verify(rows,positions,bundled=true){
+              let sites=0
+              eq(rows.length,positions.length)
+              for(let i=0;i<rows.length;i++)for(let j=0;j<4;j++){
+                  const a=positions[i][j],raw=truth(a)
+                  const x=rows[i][j]
+                  eq(x.length,width)
+                  if(x===raw)continue
+                  for(let b=0;b<width;b++)if(raw[b]!==x[b]){
+                      const u=a+b
+                      eq(raw[b],'n','FASTA different non-n at '+u)
+                      assert.ok(codes.has(u),'unexpected position '+u)
+                      eq(x[b],bundled?codes.get(u):'N','ambiguity at '+u)
+                      sites++
+                  }
+              }
+              eq(sites,positions===edge?4:0,'changed sites')
+          }
+          for(const engine of ['chromium','firefox','webkit']){
+              const browsers=[],errors=[],stats={jumps:[],near:[]}
+              try{
+                  for(let b=0;b<2;b++)browsers.push(await pw[engine].launch({headless:true}))
+                  console.log('ENGINE',engine,browsers[0].version())
+                  for(let k=0;k<2;k++){
+                      const p=await newPage(browsers[k],k,errors,'noBundledCodes')
+                      const r=await doRun(p,edge,true,null)
+                      verify(r.out,edge,false)
+                      console.log('RAWCONTROL',engine,k,'two N positions twice, all other characters match FASTA')
+                      await p.evaluate(()=>window.done())
+                      await p.close()
+                  }
+                  for(const layout of [[0,1],[1,0],[0,0]]){
+                      const pages=[]
+                      for(let i=0;i<2;i++)pages.push(await newPage(browsers[i],layout[i],errors))
+                      for(const [name,pos,hot] of [['edge',edge,null],['jumps',jumps,false],['near',near,true]]){
+                          const pics=[]
+                          for(const page of pages){
+                              const row=await doRun(page,pos,true,hot)
+                              verify(row.out,pos)
+                              eq(row.pics.length,pos.length*4)
+                              pics.push(row.pics)
+                          }
+                          for(let j=0;j<pics[0].length;j++)checkPixels(pics[0][j],pics[1][j])
+                          const distinct=new Set(pics[0]).size
+                          console.log('MATCH',engine,layout.join(''),name,pics[0].length,'panels; distinct images',distinct)
+                          assert.ok(distinct>=4)
+                          if(name==='edge')continue
+                          const times=[]
+                          for(let i=0;i<10;i++){
+                              const pair=[]
+                              for(const k of (i%2===0?[0,1]:[1,0])){
+                                  const r=await doRun(pages[k],pos,false,hot)
+                                  verify(r.out,pos)
+                                  assert.ok(r.ms>0)
+                                  pair[k]=r.ms
+                              }
+                              if(i>=2)times.push(layout[0]===1?pair.reverse():pair)
+                          }
+                          console.log('TIMES',engine,layout.join(''),name,JSON.stringify(times))
+                          if(layout[0]!==layout[1])stats[name].push(...times)
+                          else console.log('CONTROL',engine,name,median(times.map(([a,b])=>100*(1-b/a))).toFixed(2))
+                      }
+                      for(const page of pages){await page.evaluate(()=>window.done());await page.close()}
+                      eq(errors.length,0)
+                  }
+                  for(const [name,t] of Object.entries(stats)){
+                      eq(t.length,16)
+                      console.log('SUMMARY',engine,name,'ms',median(t.map(x=>x[0])).toFixed(2),median(t.map(x=>x[1])).toFixed(2),'saved %',median(t.map(([a,b])=>100*(1-b/a))).toFixed(2),'wins',t.filter(([a,b])=>b<a).length,'of',t.length)
+                  }
+              }finally{for(const browser of browsers)await browser.close()}
+          }
+          JS
+          node compare.mjs
+          git diff --exit-code HEAD -- js/genome/twobit.js test/testTwobit.js
